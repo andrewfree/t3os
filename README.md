@@ -2,8 +2,8 @@
 > **Independent fork for OS and installer portability.** This fork starts from
 > [pingdotgg/t3os](https://github.com/pingdotgg/t3os). The installer still
 > targets Ubuntu 26.04 Server on x86-64. The setup command below downloads
-> the upstream release. See [Porting t3os](docs/portability.md) for the
-> current limits and how to test a new target.
+> the upstream release. This checkout also includes an experimental
+> [Intel Mac installer profile](docs/portability.md#intel-mac-installer).
 
 <img src="docs/header.svg" alt="t3os" width="100%">
 
