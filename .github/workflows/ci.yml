@@ -23,12 +23,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # tests/test_firewall.py makes a network of its own, and is skipped without these.
-      - name: Let the firewall test run
+      - name: Prepare Linux firewall and EFI media tests
         if: runner.os == 'Linux'
         run: |
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
-          command -v nft || { sudo apt-get update -q && sudo apt-get install -yq nftables; }
+          if ! command -v nft || ! command -v xorriso || ! command -v mcopy; then
+            sudo apt-get update -q
+            sudo apt-get install -yq --no-install-recommends nftables xorriso mtools
+          fi
       # A process for each file, some at the same time, because a Mac is slow.
       - name: Unit tests
         run: ls tests | grep '^test_.*py$' | xargs -P 6 -n 1 python3 -m unittest discover tests -p
@@ -47,6 +49,10 @@ jobs:
       # SC2010: `ls | grep` on /sys/class/net is fine, interface names are plain.
       - name: ShellCheck
         run: |
+          if ! command -v shellcheck; then
+            sudo apt-get update -q
+            sudo apt-get install -yq --no-install-recommends shellcheck
+          fi
           git grep -lIE '^(#!.*\b(ba|da)?sh\b|# shellcheck shell=)' -- . ':!research' |
             xargs shellcheck --severity=warning --exclude=SC2010
       - name: Autoinstall schema

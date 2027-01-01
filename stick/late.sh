@@ -9,6 +9,9 @@ sh "$src/screen.sh" step 3 || true
 t=/target
 
 . "$src/settings"
+if [ "${T3OS_INTEL_MAC:-0}" = 1 ]; then
+  sh "$src/intel-mac-boot.sh" install "$t"
+fi
 user=$T3OS_USER
 cp -R "$src/root/." "$t/"
 install -D -m 644 "$src/settings" "$t/etc/t3os/settings"
@@ -54,6 +57,10 @@ fi
 # Remove `console=tty9` from the installed system: Ubuntu copies boot flags over,
 # and a failed boot on the installed PC must show its messages on the main screen.
 sed -i 's/ *console=tty9//g' "$t/etc/default/grub" "$t"/etc/default/grub.d/*.cfg "$t/boot/grub/grub.cfg" || true
+if [ "${T3OS_INTEL_MAC:-0}" = 1 ]; then
+  curtin in-target -- update-grub
+  sh "$src/intel-mac-boot.sh" refresh "$t"
+fi
 
 # Ethernet here. Wi-Fi comes from t3os-wifi.service at every boot, for
 # whatever Wi-Fi card the box has then (netplan's networkd backend needs it by name).

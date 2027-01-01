@@ -252,6 +252,20 @@ class LayerTests(unittest.TestCase):
             with self.subTest(zone=zone):
                 self.assertIn("there is no time zone", self.build(**layer, T3OS_TIMEZONE=zone).stderr)
 
+    def test_localtime_link_can_have_repeated_slashes(self):
+        readlink = self.tmp / "path/readlink"
+        readlink.write_text('#!/bin/sh\n[ "$1" = /etc/localtime ] && echo "$LOCALTIME"\n')
+        readlink.chmod(0o755)
+        layer = {"T3OS_LAYER": str(self.tmp / "id.pub")}
+        for link, zone in (("/usr/share/zoneinfo//UTC", "Etc/UTC"),
+                           ("../usr/share/zoneinfo///America//New_York", "America/New_York")):
+            with self.subTest(link=link):
+                result = self.build(**layer, T3OS_TIMEZONE="", LOCALTIME=link)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"\ntimezone: {zone}\n", (self.cache / "stage/autoinstall.yaml").read_text())
+        result = self.build(**layer, T3OS_TIMEZONE="/UTC", LOCALTIME="/usr/share/zoneinfo//UTC")
+        self.assertIn("there is no time zone", result.stderr)
+
     def test_a_login_name_that_yaml_reads_as_another_type_stays_a_string(self):
         for user in ("tester", "null", "true", "no", "y"):
             with self.subTest(user=user):

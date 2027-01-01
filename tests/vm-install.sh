@@ -18,6 +18,8 @@
 #   RTC_OFFSET       hardware clock error (default "+400 days", so TLS
 #                    certificates look expired. Try "+7 hours" too)
 #   VM_MEMORY        default 10G. 6G is enough, for a host with less RAM
+#   T3OS_INTEL_MAC   1: test the Mac installer and fallback with a simulated
+#                    MacBookPro9,1 identifier. OVMF is still PC firmware.
 #   T3CODE_CHANNEL   default stable, what people get
 #   T3OS_LAYER       the package layer to test (stick/layer.sh), or none. By default a
 #                    release tests its own, and a clone has none
@@ -37,7 +39,13 @@ fail() { echo "vm-install: FAIL: $*" >&2; exit 1; }
 rm -rf "$work"
 mkdir -p "$work"
 ssh-keygen -q -t ed25519 -N "" -f "$work/id"
+machine_args=()
+if [[ ${T3OS_INTEL_MAC:-0} == 1 ]]; then
+  # QEMU uses a doubled comma in a property value.
+  machine_args=(-smbios 'type=1,manufacturer=Apple Inc.,product=MacBookPro9,,1')
+fi
 env -i HOME="$work" PATH="$PATH" T3OS_HOME="$work/keys" SSH_KEYS_FILE="$work/id.pub" \
+  T3OS_INTEL_MAC="${T3OS_INTEL_MAC-0}" \
   T3OS_USER=tester T3OS_HOSTNAME=t3os-vm T3CODE_CHANNEL="${T3CODE_CHANNEL:-stable}" \
   T3OS_INSTALL_PING=0 T3OS_TIMEZONE=America/Los_Angeles OUT_ISO="$work/t3os.iso" \
   T3OS_LAYER="${T3OS_LAYER:-}" EXTRA_CMDLINE="console=tty0 console=ttyS0" "$root/stick/build.sh"
@@ -77,6 +85,7 @@ block_time -I
 qemu-img create -q -f qcow2 "$work/disk.qcow2" 256G
 cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
 qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 6 -m "${VM_MEMORY:-10G}" -display none \
+  "${machine_args[@]}" \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive if=pflash,format=raw,file="$work/vars.fd" \
   -drive if=none,id=disk,format=qcow2,discard=unmap,file="$work/disk.qcow2" \
@@ -150,6 +159,12 @@ bad=$(box 'while read -r f; do [ -r "$f" ] && { [ ! -d "$f" ] || [ -x "$f" ]; } 
 box 'stat -c "%a %n" /etc/systemd/user/t3os-update-agents.timer /usr/local/bin/t3os-update-agents'
 
 echo "== kernel"
+if [[ ${T3OS_INTEL_MAC:-0} == 1 ]]; then
+  box 'grep -qw nomodeset /proc/cmdline &&
+    sudo cmp /boot/efi/EFI/BOOT/BOOTX64.EFI /boot/efi/EFI/ubuntu/grubx64.efi &&
+    sudo cmp /boot/efi/EFI/BOOT/grub.cfg /boot/efi/EFI/ubuntu/grub.cfg' ||
+    fail "Intel Mac boot settings or fallback GRUB missing after first boot"
+fi
 # The box runs the kernel that apt tracks, so kernel updates reach it.
 box 'uname -r; dpkg-query -W -f "\${Depends}" linux-image-generic-hwe-26.04-edge | grep -q "linux-image-$(uname -r)"' ||
   fail "the running kernel is not the one apt updates"

@@ -21,6 +21,8 @@
 #   T3CODE_CHANNEL                stable (default), nightly, or preview
 #   T3OS_INSTALL_PING             0: the box does not count itself after the install
 #                                 (docs/security.md). DO_NOT_TRACK=1 does the same.
+#   T3OS_INTEL_MAC                1: direct GRUB for supported 64-bit Intel Macs.
+#                                 Requires mtools and xorriso with -extract_boot_images.
 #   WIFI_SSID, WIFI_PASS_FILE     Wi-Fi. WIFI_PASS also works, but keep
 #                                 secrets out of command lines.
 #   TS_AUTHKEY_FILE, TS_TAGS      Tailscale: an auth key (tskey-auth-...) or an
@@ -162,6 +164,7 @@ allowed = {
     "T3OS_HOSTNAME_PREFIX", "T3OS_TIMEZONE", "T3OS_PASSWORD_HASH", "T3CODE_CHANNEL",
     "WIFI_SSID", "WIFI_PASS_FILE", "WIFI_PASS", "TS_AUTHKEY_FILE", "TS_AUTHKEY",
     "TS_TAGS", "T3OS_HOME", "EXTRA_CMDLINE", "T3OS_INSTALL_PING", "DO_NOT_TRACK", "T3OS_LAYER",
+    "T3OS_INTEL_MAC",
 }
 # Two ways to give the same setting: one in the environment also wins over the other in the file.
 pairs = [("SSH_KEYS_FILE", "GITHUB_USER"), ("T3OS_HOSTNAME", "T3OS_HOSTNAME_PREFIX"),
@@ -192,6 +195,21 @@ PY
     [[ -z $setting ]] || declare "$setting"
   done <<<"$config"
 fi
+intel_mac=${T3OS_INTEL_MAC-0}
+case $intel_mac in
+  0) ;;
+  1)
+    # Extra flags go into both entries, including the unattended default.
+    if [[ ${EXTRA_CMDLINE:-} == *t3os.erase* ]]; then
+      fail "Use the ERASE menu entry. Do not put t3os.erase in EXTRA_CMDLINE."
+    fi
+    for tool in mcopy mren; do
+      command -v "$tool" >/dev/null || fail "T3OS_INTEL_MAC=1 needs mtools ($tool)"
+    done
+    out=${OUT_ISO:-$cache/$name-intel-mac.iso}
+    ;;
+  *) fail "T3OS_INTEL_MAC must be 0 or 1" ;;
+esac
 # After the settings, because T3OS_LAYER can be one of them.
 if [[ ${1:-} == fetch ]]; then
   fetch_iso
@@ -229,7 +247,7 @@ channel=${T3CODE_CHANNEL:-stable}
 ping=1
 [[ ${T3OS_INSTALL_PING:-1} == 1 ]] || ping=0
 [[ ${DO_NOT_TRACK:-0} =~ ^(0|false)$ ]] || ping=0
-zone=${T3OS_TIMEZONE:-$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p' || true)}
+zone=${T3OS_TIMEZONE:-$(readlink /etc/localtime 2>/dev/null | tr -s '/' | sed -n 's|.*zoneinfo/||p' || true)}
 zone=${zone:-UTC}
 (LC_ALL=C; [[ $zone =~ ^[A-Za-z0-9_+/-]+$ ]]) || fail "T3OS_TIMEZONE '$zone' is not a time zone name"
 # Ubuntu's installer stops at a zone that it does not know. That includes old names, and a Mac
@@ -261,6 +279,9 @@ mkdir -p "$stage/t3os/root/usr/local/share/t3os"
 cp -R "$here/root/." "$stage/t3os/root/"
 find "$stage/t3os/root" -name .DS_Store -exec rm -f {} +
 cp "$here/early.sh" "$here/late.sh" "$here/screen.sh" "$stage/t3os/"
+if [[ $intel_mac == 1 ]]; then
+  cp "$here/intel-mac-boot.sh" "$stage/t3os/"
+fi
 # First boot runs this for the dev tools.
 cp "$here/install-linux-user.sh" "$stage/t3os/root/usr/local/share/t3os/"
 # For the `t3os` command: the doctor, and the guide for a PC that is offline.
@@ -315,15 +336,21 @@ cp "$keys/ssh_host_ed25519_key" "$keys/ssh_host_ed25519_key.pub" "$stage/t3os/"
   echo "T3OS_HOSTNAME_PREFIX=$prefix"
   echo "T3CODE_CHANNEL=$channel"
   echo "T3OS_INSTALL_PING=$ping"
+  if [[ $intel_mac == 1 ]]; then echo "T3OS_INTEL_MAC=1"; fi
   echo "T3OS_LOCK_PASSWORD=$([[ -n ${T3OS_PASSWORD_HASH:-} ]] && echo 0 || echo 1)"
 } >"$stage/t3os/settings"
 # Any valid hash when there is none: late.sh locks the password then.
 hash=${T3OS_PASSWORD_HASH:-'$6$t3oslocked$U93gyTsCzTbERqNO60rU5PnMWUpYILx2cUWJBeZ0wnRII1qW6Hu/beGK8UmDz0ox0xBFgf8hijKHsNDRkk5y9/'}
-python3 - "$here/autoinstall.yaml" "$user" "${T3OS_NAME:-$user}" "$zone" "$hash" \
+python3 - "$here/autoinstall.yaml" "$user" "${T3OS_NAME:-$user}" "$zone" "$hash" "$intel_mac" \
   >"$stage/autoinstall.yaml" <<'PY'
 import json, sys
-path, user, name, zone, hash = sys.argv[1:]
+path, user, name, zone, hash, intel_mac = sys.argv[1:]
 text = open(path).read()
+if intel_mac == "1":
+    command = "  - sh /cdrom/t3os/early.sh\n"
+    if text.count(command) != 1:
+        sys.exit("build: cannot enable the Intel Mac disk checks")
+    text = text.replace(command, command.rstrip() + " intel-mac\n")
 # The installer's YAML parser breaks an emoji that is written as two JSON escapes, so
 # escape only what YAML rejects or reads as a space, as for the Wi-Fi names below.
 escapes = {n: f"\\u{n:04x}" for n in (*range(0x7f, 0xa0), 0xfffe, 0xffff)}
@@ -406,9 +433,13 @@ fi
 
 # The menu starts the install by itself only when the internal disks are empty.
 title=${release/ (/, }
-python3 - "$here/grub.cfg" "${EXTRA_CMDLINE:-}" "${title%)}" >"$stage/grub.cfg" <<'PY'
+python3 - "$here/grub.cfg" "${EXTRA_CMDLINE:-}" "${title%)}" "$intel_mac" >"$stage/grub.cfg" <<'PY'
 import sys
-print(open(sys.argv[1]).read().replace("@EXTRA_CMDLINE@", sys.argv[2]).replace("@RELEASE@", sys.argv[3]), end="")
+path, flags, title, intel_mac = sys.argv[1:]
+if intel_mac == "1":
+    print("terminal_output console")
+    flags = "nomodeset " + flags
+print(open(path).read().replace("@EXTRA_CMDLINE@", flags).replace("@RELEASE@", title), end="")
 PY
 
 maps=(-map "$stage/autoinstall.yaml" /autoinstall.yaml
@@ -433,6 +464,15 @@ else
   echo "build: no package layer: the PC downloads all packages at its first start"
 fi
 
+boot=(-boot_image any replay)
+if [[ $intel_mac == 1 ]]; then
+  echo "build: Intel Mac profile, direct GRUB and nomodeset"
+  bash "$here/intel-mac-media.sh" prepare "$base" "$stage"
+  maps+=(-map "$stage/mac-grub.efi" /EFI/boot/bootx64.efi)
+  # replay restores the original appended partitions, so override the ESP last.
+  boot+=(-append_partition 2 0xef "$stage/mac-esp.img")
+fi
+
 # Keep one ISO, so flash.sh cannot write an old one. Each is 3 to 4 GB and has secrets.
 [[ -n ${OUT_ISO:-} ]] || rm -f "$cache"/t3os*.iso "$cache"/t3os*.iso.part
 rm -f "$out" "$out.part"
@@ -440,7 +480,11 @@ umask 077
 # It gets its name when it is complete, so flash.sh never writes half an ISO.
 xorriso -indev "$base" -outdev "$out.part" \
   "${maps[@]}" \
-  -boot_image any replay || { rm -f "$out.part"; fail "could not write the ISO. See the error above"; }
+  "${boot[@]}" || { rm -f "$out.part"; fail "could not write the ISO. See the error above"; }
+if [[ $intel_mac == 1 ]]; then
+  bash "$here/intel-mac-media.sh" verify "$out.part" "$stage" ||
+    { rm -f "$out.part"; fail "Intel Mac EFI loader verification failed"; }
+fi
 mv "$out.part" "$out"
 
 # What leaves this computer. The rest, such as the Codex login, is in the plan of
