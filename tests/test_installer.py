@@ -14,22 +14,25 @@ from pathlib import Path
 STICK = Path(__file__).resolve().parents[1] / "stick"
 GUARD = (STICK / "early.sh").read_text().replace("/proc/cmdline", "/dev/stdin") \
     .replace("/autoinstall.yaml", '"$answers"').replace("/sys/block", "$sys").replace("/sys/dev/block", "$sys/dev/block") \
+    .replace("/sys/firmware", "$sys/firmware").replace("/sys/class/dmi/id", "$sys/dmi") \
+    .replace("/sys/devices", "$sys/devices") \
     .replace("sh /cdrom/t3os/screen.sh", ":").replace("/run/t3os/disk", "$sys/disk")
 # $full is the disk with data, and $layout says what is on it.
 PROBES = r"""
-udevadm() { :; }
+udevadm() { [ "$probe_error" != udev ]; }
+uname() { echo "$arch"; }
 findmnt() { [ "$2 $3" = "MAJ:MIN /cdrom" ] && echo "  $boot"; }
 lsblk() {
     case "$1 $2" in
         "-dno SIZE,MODEL") echo "  1T Disk" ;;
-        "-dbnro NAME,TYPE,SIZE,ROTA,TRAN") echo "$disks" ;;
+        "-dbnro NAME,TYPE,SIZE,ROTA,TRAN") echo "$disks"; [ "$probe_error" != inventory ] ;;
         "-nro NAME") echo "${3#/dev/}"; if [ "$3 $layout" = "/dev/$full partitions" ]; then echo "${full}1"; fi ;;
         *) exit 2 ;;
     esac
 }
 stat() { echo "${room:-1000 1000000}"; }  # total and free bytes of the firmware
-mountpoint() { [ -n "$room" ]; }
-mount() { [ "$*" = "-o remount,ro /sys/firmware/efi/efivars" ] && [ "$room" != "262044 1" ] && : >"$sys/read-only"; }
+mountpoint() { [ "$mounted" = 1 ] || [ -n "$room" ]; }
+mount() { [ "$*" = "-o remount,ro $sys/firmware/efi/efivars" ] && [ "$room" != "262044 1" ] && echo remount >>"$sys/read-only"; }
 wipefs() {
     case "$5 $layout" in
         "/dev/$full unreadable") return 1 ;;
@@ -45,9 +48,13 @@ USB_SSD = "sdd disk 2000000000000 0 usb"
 
 
 class DiskGuardTests(unittest.TestCase):
-    def install(self, *disks, flag="t3os.auto", full="", layout="partitions", boot="8:1", stick=STICK_DISK, room=""):
+    def install(self, *disks, flag="t3os.auto", full="", layout="partitions", boot="8:1", stick=STICK_DISK, room="",
+                args=(), vendor="Apple Inc.", model="MacBookPro9,1", arch="x86_64", bits="64", efi=True,
+                efivars=True, mounted=True, secureboot=b"\x06\0\0\0\0", disk_paths=None, removable="0",
+                probe_error=""):
         """The disk that early.sh gives to the installer, or its message when it stops."""
         with tempfile.TemporaryDirectory() as tmp:
+            tmp = str(Path(tmp).resolve())
             config = Path(tmp, "autoinstall.yaml")
             shutil.copy(STICK / "autoinstall.yaml", config)
             card = Path(tmp, "mmcblk1/device")
@@ -62,10 +69,38 @@ class DiskGuardTests(unittest.TestCase):
             for number, device in (("8:0", sda), ("8:1", sda / "sda1"), ("252:0", ventoy)):
                 Path(tmp, "dev/block", number).symlink_to(device)
             Path(tmp, "sda").symlink_to(sda)
+            for line in disks:
+                name = line.split()[0]
+                device = Path(tmp, (disk_paths or {}).get(name, f"devices/pci0000:00/0000:00:1f.2/block/{name}"))
+                device.mkdir(parents=True, exist_ok=True)
+                block = Path(tmp, name)
+                if not block.exists():
+                    block.symlink_to(device)
+                (block / "removable").write_text((removable.get(name, "0") if isinstance(removable, dict) else removable) + "\n")
+            dmi = Path(tmp, "dmi")
+            dmi.mkdir()
+            (dmi / "sys_vendor").write_text(vendor + "\n")
+            (dmi / "product_name").write_text(model + "\n")
+            firmware = Path(tmp, "firmware/efi")
+            if efi:
+                firmware.mkdir(parents=True)
+                if bits is not None:
+                    (firmware / "fw_platform_size").write_text(bits + "\n")
+            variables = firmware / "efivars"
+            if efivars:
+                variables.mkdir(parents=True)
+            secure = variables / "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+            if isinstance(secureboot, bytes) and efivars:
+                secure.write_bytes(secureboot)
+            elif secureboot == "unreadable" and efivars:
+                secure.symlink_to(variables / "missing")
             result = subprocess.run(
-                ["sh", "-c", PROBES + GUARD], input=f"autoinstall {flag} ---\n", text=True, capture_output=True,
+                ["sh", "-c", PROBES + GUARD, "early.sh", *args], input=f"autoinstall {flag} ---\n", text=True, capture_output=True,
                 env={"disks": "\n".join((stick, *disks)), "full": full, "layout": layout, "boot": boot,
-                     "answers": str(config), "sys": tmp, "room": room, "PATH": os.environ["PATH"]})
+                     "answers": str(config), "sys": tmp, "room": room, "arch": arch, "probe_error": probe_error,
+                     "mounted": "1" if args == ("intel-mac",) and mounted else "0", "PATH": os.environ["PATH"]})
+            if isinstance(secureboot, bytes) and efivars:
+                self.assertEqual(secure.read_bytes(), secureboot, "the SecureBoot variable was changed")
             before, after = (path.read_text() for path in (STICK / "autoinstall.yaml", config))
             if result.returncode:
                 self.assertEqual(after, before, "stopped, but the installer has a disk")
@@ -73,6 +108,8 @@ class DiskGuardTests(unittest.TestCase):
             disk = result.stdout.split("installing on /dev/")[1].split()[0]
             self.assertEqual(after.replace("nvram: false", "nvram: true"), before.replace("@DISK@", f"/dev/{disk}"))
             self.assertEqual("update_nvram: false" in after, Path(tmp, "read-only").exists())
+            if Path(tmp, "read-only").exists():
+                self.assertEqual(Path(tmp, "read-only").read_text(), "remount\n", "EFI variables were remounted more than once")
             return disk + " without a boot entry" * ("update_nvram: true" not in after)
 
     def test_a_full_firmware_does_not_stop_the_install_after_the_erase(self):
@@ -136,6 +173,105 @@ class DiskGuardTests(unittest.TestCase):
 
     def test_data_on_a_usb_drive_does_not_stop_the_install(self):
         self.assertEqual(self.install(NVME, USB_SSD, full="sdd"), "nvme0n1")
+
+    def test_installer_profile_must_be_known_and_have_no_extra_arguments(self):
+        for args in (("other",), ("",), ("intel-mac", "extra")):
+            with self.subTest(args=args):
+                self.assertIn("UNKNOWN-PROFILE:", self.install(NVME, args=args))
+
+    def test_intel_mac_uses_fallback_boot_without_writing_efi_variables(self):
+        for disk, name in ((NVME, "nvme0n1"), (SSD, "sdb")):
+            for vendor in ("Apple Inc.", "Apple Computer, Inc."):
+                for secureboot in (None, b"\x06\0\0\0\0", b"\x07\0\0\0\0"):
+                    with self.subTest(disk=name, vendor=vendor, secureboot=secureboot):
+                        self.assertEqual(self.install(disk, args=("intel-mac",), vendor=vendor, secureboot=secureboot),
+                                         name + " without a boot entry")
+        self.assertIn("NO-BOOT-ENTRY:", self.install(NVME, args=("intel-mac",), room="262044 1"))
+        for room in ("262044 4095", "131072 0", "0 0"):
+            self.assertEqual(self.install(NVME, args=("intel-mac",), room=room), "nvme0n1 without a boot entry")
+
+    def test_intel_mac_requires_a_known_pre_t2_apple_and_64_bit_efi(self):
+        for settings, code in (({"vendor": "Other"}, "NOT-INTEL-MAC"),
+                               ({"model": "MacBookPro15,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "MacBookAir8,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "iMacPro1,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "iMac20,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "Macmini8,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "MacPro7,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "MacBookPro1,1"}, "UNSUPPORTED-MAC"),
+                               ({"model": "MacBookPro9,10"}, "UNSUPPORTED-MAC"),
+                               ({"arch": "aarch64"}, "NOT-INTEL-MAC"),
+                               ({"bits": "32"}, "MAC-EFI"), ({"bits": None}, "MAC-EFI"),
+                               ({"bits": ""}, "MAC-EFI"), ({"efi": False, "efivars": False}, "MAC-EFI")):
+            with self.subTest(settings=settings):
+                self.assertIn(code + ":", self.install(NVME, args=("intel-mac",), **settings))
+
+    def test_intel_mac_model_allowlist(self):
+        models = ("MacBook8,1 MacBook9,1 MacBook10,1 MacBookAir5,1 MacBookAir5,2 MacBookAir6,1 MacBookAir6,2 "
+                  "MacBookAir7,1 MacBookAir7,2 MacBookPro9,1 MacBookPro9,2 MacBookPro10,1 MacBookPro10,2 "
+                  "MacBookPro11,1 MacBookPro11,2 MacBookPro11,3 MacBookPro11,4 MacBookPro11,5 MacBookPro12,1 "
+                  "MacBookPro13,1 MacBookPro13,2 MacBookPro13,3 MacBookPro14,1 MacBookPro14,2 MacBookPro14,3 "
+                  "Macmini6,1 Macmini6,2 Macmini7,1 iMac13,1 iMac13,2 iMac13,3 iMac14,1 iMac14,2 iMac14,3 "
+                  "iMac14,4 iMac15,1 iMac16,1 iMac16,2 iMac17,1 iMac18,1 iMac18,2 iMac18,3 MacPro5,1 MacPro6,1")
+        for model in models.split():
+            with self.subTest(model=model):
+                self.assertEqual(self.install(NVME, args=("intel-mac",), model=model), "nvme0n1 without a boot entry")
+
+    def test_intel_mac_never_accepts_enabled_unknown_or_unreadable_secure_boot(self):
+        for secureboot in (b"\x06\0\0\0\x01", b"\x07\0\0\0\x01", b"", b"\0", b"\x06\0\0\0\x02",
+                           b"\x06\0\0\0\0\0", b"\0\0\0\0\0", "unreadable"):
+            with self.subTest(secureboot=secureboot):
+                self.assertIn("SECUREBOOT-", self.install(NVME, args=("intel-mac",), secureboot=secureboot))
+        for settings in ({"mounted": False}, {"efivars": False}):
+            with self.subTest(settings=settings):
+                self.assertIn("SECUREBOOT-UNKNOWN:", self.install(NVME, args=("intel-mac",), secureboot=None, **settings))
+
+    def test_intel_mac_accepts_only_local_internal_disks(self):
+        for disk, settings in (("sde disk 512000000000 0 iscsi", {}),
+                               ("sde disk 512000000000 0 fc", {}),
+                               ("sde disk 512000000000 0 sata", {"removable": "1"}),
+                               ("sde disk 512000000000 0 sata", {"disk_paths": {"sde": "devices/pci0000:00/host1/session1/block/sde"}}),
+                               ("sde disk 512000000000 0 sata", {"disk_paths": {"sde": "devices/pci0000:00/usb1/block/sde"}}),
+                               ("sde disk 512000000000 0 sata", {"disk_paths": {"sde": "devices/pci0000:00/rport-1:0-0/block/sde"}}),
+                               (USB_SSD, {}), ("mmcblk1 disk 256000000000 0 mmc", {})):
+            with self.subTest(disk=disk, settings=settings):
+                message = self.install(disk, args=("intel-mac",), **settings)
+                self.assertIn("NO-DISK:", message)
+                self.assertNotIn("AHCI", message)
+
+    def test_intel_mac_does_not_hide_unidentified_internal_disks(self):
+        for disk, settings in (("sde disk 512000000000 0", {}),
+                               ("sde disk 512000000000 0 sas", {}),
+                               ("sde disk 512000000000 0 sata", {"removable": {"sde": ""}}),
+                               ("sde disk 512000000000 0 sata", {"disk_paths": {"sde": "devices/platform/unknown/block/sde"}})):
+            for flag in ("t3os.auto", "t3os.erase"):
+                with self.subTest(disk=disk, settings=settings, flag=flag):
+                    self.assertIn("UNSUPPORTED-DISK:", self.install(NVME, disk, args=("intel-mac",), flag=flag, **settings))
+
+    def test_intel_mac_counts_both_ata_and_nvme_as_internal_disks(self):
+        ata = "sde disk 512000000000 0 ata"
+        self.assertEqual(self.install(ata, args=("intel-mac",)), "sde without a boot entry")
+        for disk in (ata, SSD):
+            self.assertIn("SEVERAL-DISKS:", self.install(NVME, disk, args=("intel-mac",), flag="t3os.erase"))
+            self.assertIn("DISKS-NOT-EMPTY:", self.install(NVME, disk, args=("intel-mac",), full=disk.split()[0]))
+
+    def test_intel_mac_stops_on_an_incomplete_inventory(self):
+        for error in ("udev", "inventory"):
+            for flag in ("t3os.auto", "t3os.erase"):
+                with self.subTest(error=error, flag=flag):
+                    self.assertIn("DISK-INVENTORY:", self.install(NVME, args=("intel-mac",), flag=flag,
+                                                                 probe_error=error))
+
+    def test_intel_mac_keeps_installer_media_and_existing_data_safe(self):
+        stick = "sda disk 2000000000000 0 sata"
+        for boot in ("8:0", "8:1", "252:0"):
+            self.assertEqual(self.install(NVME, args=("intel-mac",), boot=boot, stick=stick),
+                             "nvme0n1 without a boot entry")
+        for layout in ("partitions", "filesystem", "unreadable"):
+            self.assertIn("DISK-NOT-EMPTY:", self.install(NVME, args=("intel-mac",), full="nvme0n1", layout=layout))
+        self.assertEqual(self.install(NVME, args=("intel-mac",), full="nvme0n1", flag="t3os.erase"),
+                         "nvme0n1 without a boot entry")
+        self.assertIn("SEVERAL-DISKS:", self.install(NVME, SSD, args=("intel-mac",), flag="t3os.erase"))
 
 
 class ScreenTests(unittest.TestCase):
