@@ -247,7 +247,7 @@ channel=${T3CODE_CHANNEL:-stable}
 ping=1
 [[ ${T3OS_INSTALL_PING:-1} == 1 ]] || ping=0
 [[ ${DO_NOT_TRACK:-0} =~ ^(0|false)$ ]] || ping=0
-zone=${T3OS_TIMEZONE:-$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p' || true)}
+zone=${T3OS_TIMEZONE:-$(readlink /etc/localtime 2>/dev/null | tr -s '/' | sed -n 's|.*zoneinfo/||p' || true)}
 zone=${zone:-UTC}
 (LC_ALL=C; [[ $zone =~ ^[A-Za-z0-9_+/-]+$ ]]) || fail "T3OS_TIMEZONE '$zone' is not a time zone name"
 # Ubuntu's installer stops at a zone that it does not know. That includes old names, and a Mac
